@@ -1,182 +1,208 @@
 """
 feature_extractor.py
 --------------------
-Extracts numerical features from a URL string so that a machine learning
-model can classify it as phishing or legitimate.
+Turns a URL string into a fixed set of numbers a model can learn from.
 
-Why features instead of the raw URL?
-  ML models work with numbers, not strings. We convert URL properties
-  (length, special characters, suspicious words, etc.) into a fixed-size
-  list of numbers that the model can learn from.
-
-Each function here returns a Python dict of {feature_name: value}.
+The scheme (http/https) and a leading "www." are deliberately ignored. In the
+training data they reflect how each list was collected more than whether a site
+is safe, and most phishing sites use HTTPS today.
 """
 
-import re
 import math
-from urllib.parse import urlparse, parse_qs
+import re
 from collections import Counter
+from urllib.parse import parse_qsl, urlsplit
+
+SUSPICIOUS_WORDS = [
+    'login', 'logon', 'signin', 'verify', 'verification', 'secure', 'security',
+    'account', 'update', 'confirm', 'banking', 'payment', 'password', 'webscr',
+    'bonus', 'prize', 'support', 'alert', 'suspended', 'billing', 'invoice',
+    'wallet', 'unlock', 'recover', 'webmail', 'authenticate', 'helpdesk',
+]
+
+# Brands that are often impersonated
+BRANDS = [
+    'paypal', 'amazon', 'apple', 'icloud', 'microsoft', 'office365', 'outlook',
+    'google', 'gmail', 'netflix', 'ebay', 'facebook', 'instagram', 'whatsapp',
+    'linkedin', 'twitter', 'dropbox', 'docusign', 'adobe', 'chase',
+    'wellsfargo', 'bankofamerica', 'citibank', 'hsbc', 'barclays', 'santander',
+    'coinbase', 'binance', 'metamask', 'blockchain', 'dhl', 'fedex', 'usps',
+    'steam', 'roblox', 'spotify', 'booking', 'airbnb', 'telegram', 'github',
+    'youtube', 'yahoo', 'walmart', 'revolut', 'allegro', 'trezor', 'ledger',
+]
+BRAND_SET = set(BRANDS)
+
+# A brand's .com counts as official. These are the exceptions: brands that run
+# their own country sites, and official domains that are not a .com.
+COUNTRY_SITE_BRANDS = {'google', 'amazon', 'ebay', 'yahoo', 'hsbc', 'dhl'}
+OTHER_OFFICIAL = {'telegram.org', 'metamask.io', 'trezor.io', 'allegro.pl', 'santander.co.uk',
+                  'barclays.co.uk', 'santander.com.br'}
+
+SHORTENERS = {
+    'bit.ly', 'tinyurl.com', 'goo.gl', 't.co', 'ow.ly', 'is.gd', 'buff.ly',
+    'rebrand.ly', 'cutt.ly', 'rb.gy', 't.ly', 'shorturl.at', 'tiny.cc', 'qrco.de',
+}
+
+# Services where anyone can publish a page under a shared domain
+FREE_HOSTS = (
+    'github.io', 'gitlab.io', 'pages.dev', 'workers.dev', 'vercel.app',
+    'netlify.app', 'web.app', 'firebaseapp.com', 'herokuapp.com', 'weebly.com',
+    'weeblysite.com', 'wixsite.com', 'blogspot.com', 'wordpress.com',
+    '000webhostapp.com', 'glitch.me', 'framer.website', 'framer.app',
+    'framer.wiki', 'webflow.io', 'square.site', 'repl.co', 'replit.app',
+    'r2.dev', 'godaddysites.com', 'mystrikingly.com', 'duckdns.org',
+    'sites.google.com', 'docs.google.com', 'forms.gle', 'ngrok.io',
+    'ngrok-free.app', 'azurewebsites.net', 'onrender.com', 'surge.sh',
+)
+
+SUSPICIOUS_TLDS = {
+    'xyz', 'tk', 'ml', 'ga', 'cf', 'gq', 'pw', 'top', 'click', 'link', 'work',
+    'icu', 'cyou', 'buzz', 'rest', 'loan', 'live', 'online', 'site', 'shop',
+    'club', 'vip', 'cfd', 'sbs', 'bond', 'info', 'biz', 'support',
+}
+SECOND_LEVEL = {'co', 'com', 'org', 'net', 'gov', 'ac', 'edu', 'or', 'ne', 'go', 'gob'}
+FREE_CCTLDS = {'tk', 'ml', 'ga', 'cf', 'gq', 'pw', 'cc'}  # cheap or free to register
+
+# Characters commonly swapped to imitate a letter
+LOOKALIKES = str.maketrans({'0': 'o', '1': 'l', '3': 'e', '4': 'a', '5': 's', '7': 't', '8': 'b'})
 
 
-# ---------------------------------------------------------------------------
-# Helper: Shannon Entropy
-# Measures how "random" or unpredictable a string is.
-# Phishing URLs often contain randomly generated strings (high entropy).
-# Legitimate URLs tend to use real words (lower entropy).
-# Formula: H = -Σ p(c) * log2(p(c))  for each unique character c
-# ---------------------------------------------------------------------------
 def calculate_entropy(text: str) -> float:
+    """Shannon entropy: higher means more random-looking text."""
     if not text:
         return 0.0
-    freq = Counter(text)
     total = len(text)
-    return -sum((f / total) * math.log2(f / total) for f in freq.values())
+    return -sum((n / total) * math.log2(n / total) for n in Counter(text).values())
 
 
-# ---------------------------------------------------------------------------
-# Main feature extractor
-# ---------------------------------------------------------------------------
-def extract_features(url: str) -> dict:
-    """
-    Take a URL string and return a dictionary of numerical features.
-
-    Parameters
-    ----------
-    url : str
-        The URL to analyse (e.g. "http://paypal-login.xyz/verify?id=1234")
-
-    Returns
-    -------
-    dict
-        A flat dictionary where keys are feature names and values are numbers.
-        Example: {'url_length': 42, 'has_https': 0, 'num_hyphens': 2, ...}
-    """
-
-    features = {}
-    url_str = str(url).strip()
-
-    # ── Parse the URL into its components ───────────────────────────────────
-    # urlparse splits "https://sub.example.com:8080/path?q=1" into:
-    #   scheme  = "https"
-    #   netloc  = "sub.example.com:8080"  (domain + optional port)
-    #   path    = "/path"
-    #   query   = "q=1"
+def split_url(url: str):
+    """Return (host, port, path, query), ignoring scheme, user info and www."""
+    text = re.sub(r'^[a-zA-Z][a-zA-Z0-9+.\-]*://', '', str(url).strip())
     try:
-        # Add http:// if missing so urlparse works correctly
-        to_parse = url_str if '://' in url_str else 'http://' + url_str
-        parsed   = urlparse(to_parse)
-        domain   = parsed.netloc.lower().split(':')[0]  # strip port from domain
-        path     = parsed.path
-        query    = parsed.query
-        scheme   = parsed.scheme.lower()
-    except Exception:
-        domain = path = query = scheme = ''
+        parts = urlsplit('//' + text)
+        netloc, path, query = parts.netloc, parts.path, parts.query
+    except ValueError:  # e.g. malformed IPv6 brackets
+        netloc, _, path = text.partition('/')
+        path, _, query = path.partition('?')
+        path = '/' + path if path else ''
+    host = netloc.rsplit('@', 1)[-1].lower()
+    host, _, port = host.partition(':')
+    if host.startswith('www.'):
+        host = host[4:]
+    return host.strip('.'), port, '' if path == '/' else path, query
 
-    # ── 1. URL-level features ───────────────────────────────────────────────
 
-    # Total length of the URL — phishing URLs tend to be long
-    features['url_length'] = len(url_str)
+def is_ip(host: str) -> bool:
+    return re.fullmatch(r'\d{1,3}(\.\d{1,3}){3}', host) is not None
 
-    # Whether the URL uses HTTPS (secure) or plain HTTP
-    # Phishing sites often skip SSL or use fake certs
-    features['has_https'] = 1 if scheme == 'https' else 0
 
-    # IP address used instead of a domain name — a classic phishing indicator
-    # e.g. http://192.168.1.1/login instead of http://mybank.com/login
-    features['has_ip'] = 1 if re.match(r'^\d{1,3}(\.\d{1,3}){3}', domain) else 0
+def split_host(host: str):
+    """Split a host into (subdomain, name, suffix): a.b.co.uk -> ('a', 'b', 'co.uk')."""
+    labels = host.split('.')
+    if is_ip(host) or len(labels) < 2:
+        return '', host, ''
+    n = 2 if len(labels) > 2 and len(labels[-1]) == 2 and labels[-2] in SECOND_LEVEL else 1
+    return '.'.join(labels[:-n - 1]), labels[-n - 1], '.'.join(labels[-n:])
 
-    # ── 2. Special character counts ────────────────────────────────────────
-    # These help catch encoding tricks and complex query strings
 
-    features['num_dots']           = url_str.count('.')
-    features['num_hyphens']        = url_str.count('-')
-    features['num_underscores']    = url_str.count('_')
-    features['num_slashes']        = url_str.count('/')
-    features['num_question_marks'] = url_str.count('?')
-    features['num_equal_signs']    = url_str.count('=')
+def registered_domain(url: str) -> str:
+    """The part of a URL its owner registered, e.g. mail.google.com -> google.com."""
+    _, name, suffix = split_host(split_url(url)[0])
+    return f'{name}.{suffix}' if suffix else name
 
-    # @ in URL can be used to confuse browsers: http://evil.com@real.com/
-    features['num_at_signs']   = url_str.count('@')
-    features['num_ampersands'] = url_str.count('&')
 
-    # % indicates URL encoding — sometimes used to hide characters
-    features['num_percent']    = url_str.count('%')
+def _one_edit_apart(a: str, b: str) -> bool:
+    """True if one insert, delete, substitution or adjacent swap turns a into b."""
+    if a == b or abs(len(a) - len(b)) > 1:
+        return False
+    i = 0
+    while i < min(len(a), len(b)) and a[i] == b[i]:
+        i += 1
+    if len(a) == len(b):
+        return a[i + 1:] == b[i + 1:] or (
+            a[i:i + 2] == b[i:i + 2][::-1] and a[i + 2:] == b[i + 2:])
+    return a[i + 1:] == b[i:] if len(a) > len(b) else a[i:] == b[i + 1:]
 
-    # High digit count in domain = often auto-generated phishing URL
-    features['num_digits'] = sum(c.isdigit() for c in url_str)
 
-    # ── 3. Domain-level features ────────────────────────────────────────────
+def brand_signals(host: str):
+    """Return (is_official, brand_misuse, lookalike) for a host name."""
+    _, name, suffix = split_host(host)
+    last = suffix.split('.')[-1]
+    country_site = (name in COUNTRY_SITE_BRANDS and len(last) == 2
+                    and last not in FREE_CCTLDS)
+    if (name in BRAND_SET and suffix == 'com') or country_site or f'{name}.{suffix}' in OTHER_OFFICIAL:
+        return 1, 0, 0
 
-    features['domain_length'] = len(domain)
+    misuse = lookalike = 0
+    for token in filter(None, re.split(r'[.\-_]', host)):
+        if token in BRAND_SET or any(len(b) >= 6 and b in token for b in BRANDS):
+            misuse = 1
+            continue
+        plain = token.translate(LOOKALIKES).replace('rn', 'm').replace('vv', 'w')
+        if plain != token and any(
+                plain == b or (len(b) >= 6 and b in plain) for b in BRANDS):
+            lookalike = 1
+        elif len(token) >= 6 and any(
+                len(b) >= 6 and token[0] == b[0] and _one_edit_apart(token, b) for b in BRANDS):
+            lookalike = 1
+    return 0, misuse, lookalike
 
-    # Number of subdomains — e.g. "login.secure.paypal.com.evil.xyz" has many
-    # We subtract 2 for the registered domain + TLD (e.g. "evil" + "xyz")
-    domain_clean = domain.replace('www.', '')
-    parts = domain_clean.split('.')
-    features['num_subdomains'] = max(0, len(parts) - 2)
 
-    # Non-standard port (e.g. :8080) is unusual for legitimate sites
-    features['has_port'] = 1 if re.search(r':\d+', parsed.netloc if parsed else '') else 0
+def extract_features(url: str) -> dict:
+    """Return a flat dictionary of {feature name: number} for a URL."""
+    raw = str(url).strip()
+    host, port, path, query = split_url(raw)
+    subdomain, name, suffix = split_host(host)
+    rest = path + ('?' + query if query else '')
+    text = (host + rest).lower()
+    official, misuse, lookalike = brand_signals(host)
+    free_host = any(host == h or host.endswith('.' + h) for h in FREE_HOSTS)
+    vowels = sum(c in 'aeiou' for c in name)
+    letters = sum(c.isalpha() for c in name)
 
-    # Hyphens in the domain often signal brand impersonation
-    # e.g. "pay-pal-login.com" vs "paypal.com"
-    features['domain_has_hyphen'] = 1 if '-' in domain else 0
-
-    # Number of hyphens specifically in the domain (not the path)
-    features['domain_hyphen_count'] = domain.count('-')
-
-    # ── 4. Suspicious keyword count ────────────────────────────────────────
-    # These are words commonly found in phishing URLs to trick users
-    suspicious_words = [
-        'login', 'signin', 'verify', 'secure', 'account', 'update',
-        'confirm', 'banking', 'payment', 'password', 'webscr', 'cmd',
-        'free', 'lucky', 'bonus', 'click', 'win', 'prize',
-        'paypal', 'amazon', 'apple', 'microsoft', 'google',
-        'netflix', 'bank', 'ebay', 'support', 'alert', 'suspended'
-    ]
-    url_lower = url_str.lower()
-    features['num_suspicious_words'] = sum(w in url_lower for w in suspicious_words)
-
-    # ── 5. Entropy — measures randomness ────────────────────────────────────
-
-    # Full URL entropy — randomly generated URLs score high
-    features['url_entropy'] = round(calculate_entropy(url_str), 4)
-
-    # Domain-only entropy — e.g. "xk92jf.xyz" is highly random
-    features['domain_entropy'] = round(calculate_entropy(domain), 4)
-
-    # ── 6. Path features ────────────────────────────────────────────────────
-
-    features['path_length'] = len(path)
-
-    # Path depth = number of directory levels: /a/b/c → depth 3
-    features['path_depth'] = len([x for x in path.split('/') if x])
-
-    # ── 7. Query string features ────────────────────────────────────────────
-
-    features['query_length'] = len(query)
-
-    # Number of query parameters — phishing URLs often pass lots of params
-    features['num_params'] = len(parse_qs(query)) if query else 0
-
-    # ── 8. Redirect indicator ──────────────────────────────────────────────
-    # URL-within-a-URL trick: http://evil.com/redirect?url=http://bank.com
-    features['has_redirect'] = 1 if url_str.count('http') > 1 else 0
-
-    # ── 9. URL shortener ───────────────────────────────────────────────────
-    # Shortened URLs hide the real destination — common in phishing campaigns
-    shorteners = ['bit.ly', 'tinyurl', 'goo.gl', 't.co', 'ow.ly', 'is.gd', 'buff.ly']
-    features['is_shortened'] = 1 if any(s in domain for s in shorteners) else 0
-
-    # ── 10. Suspicious TLD ─────────────────────────────────────────────────
-    # Some TLDs are disproportionately used for phishing due to low cost / anonymity
-    suspicious_tlds = ['.xyz', '.tk', '.ml', '.ga', '.cf', '.gq',
-                       '.pw', '.top', '.click', '.link', '.work']
-    features['suspicious_tld'] = 1 if any(domain.endswith(t) for t in suspicious_tlds) else 0
-
-    return features
+    return {
+        # Whole URL
+        'url_length': len(host + rest),
+        'num_digits': sum(c.isdigit() for c in text),
+        'num_at_signs': raw.count('@'),
+        'num_percent': rest.count('%'),
+        'url_entropy': round(calculate_entropy(text), 4),
+        'num_suspicious_words': sum(w in text for w in SUSPICIOUS_WORDS),
+        # Host
+        'host_length': len(host),
+        'name_length': len(name),
+        'num_subdomains': len(subdomain.split('.')) if subdomain else 0,
+        'subdomain_length': len(subdomain),
+        'host_hyphens': host.count('-'),
+        'host_digits': sum(c.isdigit() for c in host),
+        'host_entropy': round(calculate_entropy(host), 4),
+        'vowel_ratio': round(vowels / letters, 4) if letters else 0.0,
+        'has_ip': int(is_ip(host)),
+        'has_port': int(bool(port)),
+        'has_punycode': int('xn--' in host),
+        'suspicious_tld': int(suffix.split('.')[-1] in SUSPICIOUS_TLDS),
+        'is_com': int(suffix == 'com'),
+        'is_shortened': int(host in SHORTENERS),
+        'free_hosting': int(free_host),
+        'host_suspicious_words': sum(w in host for w in SUSPICIOUS_WORDS),
+        # Brand impersonation
+        'official_brand_domain': int(official and not free_host),
+        'brand_in_wrong_domain': misuse,
+        'brand_lookalike': lookalike,
+        'brand_in_path': int(not official and any(
+            len(b) >= 5 and b in rest.lower() for b in BRANDS)),
+        # Path and query
+        'path_length': len(path),
+        'path_depth': len([p for p in path.split('/') if p]),
+        'path_hyphens': path.count('-'),
+        'path_digits': sum(c.isdigit() for c in path),
+        'has_script_file': int(bool(re.search(r'\.(php|html?|aspx?|cgi|exe|zip)$', path.lower()))),
+        'query_length': len(query),
+        'num_params': len(parse_qsl(query, keep_blank_values=True)),
+        'has_redirect': int(bool(re.search(r'https?(:|%3a)', rest.lower()))),
+    }
 
 
 def get_feature_names() -> list:
-    """Return the ordered list of feature names (matches extract_features output)."""
-    return list(extract_features("http://example.com").keys())
+    """Return the ordered list of feature names."""
+    return list(extract_features('http://example.com'))

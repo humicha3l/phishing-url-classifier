@@ -15,3 +15,6 @@ __pycache__/
 
 # Environment variables
 .env
+
+# Trained on first run
+model/

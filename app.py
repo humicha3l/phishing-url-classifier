@@ -6,19 +6,19 @@ Streamlit web UI for the Phishing URL Classifier.
 Run with:
     streamlit run app.py
 
-On first run, if no trained model exists, the app trains it automatically.
-Subsequent runs load the saved model from disk (near-instant).
+On first run the app trains the model, which takes a few seconds.
+Later runs load the saved model from disk.
 """
 
 import os
 import time
 import joblib
-import numpy as np
 import pandas as pd
 import streamlit as st
 
-from feature_extractor import extract_features, get_feature_names
-from train import train_and_save
+from feature_extractor import extract_features, split_url
+from train import (MODEL_PATH, PHISHING_AT, SUSPICIOUS_AT, phishing_probability,
+                   train_and_save)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -80,6 +80,13 @@ st.markdown("""
     padding: 24px 32px;
     text-align: center;
   }
+  .result-suspicious {
+    background: rgba(245,166,35,0.1);
+    border: 2px solid #f5a623;
+    border-radius: 12px;
+    padding: 24px 32px;
+    text-align: center;
+  }
   .result-title { font-size: 2rem; font-weight: 800; margin: 0; }
   .result-sub   { font-size: 1rem; opacity: 0.8; margin-top: 6px; }
 
@@ -121,14 +128,11 @@ st.markdown("""
 # ─────────────────────────────────────────────────────────────
 @st.cache_resource
 def load_model():
-    model_path = 'model/phishing_model.pkl'
-    if os.path.exists(model_path):
+    if os.path.exists(MODEL_PATH):
         try:
-            return joblib.load(model_path)
+            return joblib.load(MODEL_PATH)
         except Exception as e:
-            # A model saved by one scikit-learn version may not load in another.
-            # Log the reason, then rebuild the model with the installed version.
-            print(f"Could not load {model_path}: {type(e).__name__}: {e}. Retraining.")
+            print(f"Could not load {MODEL_PATH}: {type(e).__name__}: {e}. Retraining.")
 
     with st.spinner("Training the classifier, please wait..."):
         return train_and_save()
@@ -148,40 +152,24 @@ def classify_url(url: str, model_pkg: dict) -> dict:
 
     Returns
     -------
-    dict with keys: label, confidence, probability, features, risk_level
+    dict with keys: verdict, phish_prob, features
     """
-    model         = model_pkg['model']
-    feature_names = model_pkg['feature_names']
-
-    # Extract the same features used during training
-    feats = extract_features(url)
-    X     = np.array([[feats[f] for f in feature_names]])
-
-    # predict() returns 0 (legit) or 1 (phishing)
-    label = model.predict(X)[0]
-
-    # predict_proba() returns [P(legit), P(phishing)]
-    proba      = model.predict_proba(X)[0]
-    confidence = proba[label] * 100  # confidence in the predicted class
-    phish_prob = proba[1] * 100      # probability of being phishing (always useful)
-
-    # Risk level based on phishing probability
-    if phish_prob >= 80:
-        risk = "High"
-    elif phish_prob >= 50:
-        risk = "Medium"
-    elif phish_prob >= 30:
-        risk = "Low"
+    prob = phishing_probability(model_pkg['model'], model_pkg['feature_names'], [url])[0]
+    if prob >= PHISHING_AT:
+        verdict = 'Phishing'
+    elif prob >= SUSPICIOUS_AT:
+        verdict = 'Suspicious'
     else:
-        risk = "Very Low"
+        verdict = 'Likely legitimate'
 
     return {
-        'label':      label,           # 0 = legitimate, 1 = phishing
-        'confidence': confidence,
-        'phish_prob': phish_prob,
-        'risk_level': risk,
-        'features':   feats,
+        'verdict':    verdict,
+        'phish_prob': prob * 100,
+        'features':   extract_features(url),
     }
+
+
+ICONS = {'Phishing': '🔴', 'Suspicious': '🟠', 'Likely legitimate': '🟢'}
 
 
 # ─────────────────────────────────────────────────────────────
@@ -202,12 +190,13 @@ with st.sidebar:
 
     # Load model and show stats
     model_pkg = load_model()
-    acc = model_pkg.get('accuracy', 0)
-    cv  = model_pkg.get('cv_accuracy', 0)
+    metrics = model_pkg['metrics']
 
     st.markdown("**Model Performance**")
-    st.markdown(f"- Test Accuracy: **{acc*100:.1f}%**")
-    st.markdown(f"- CV Accuracy:   **{cv*100:.1f}%**")
+    st.caption("Measured on websites the model has not seen")
+    st.markdown(f"- Phishing flagged: **{metrics['caught']*100:.0f}%**")
+    st.markdown(f"- Legitimate sites flagged: **{metrics['false_alarms']*100:.0f}%**")
+    st.markdown(f"- Legitimate sites called phishing: **{metrics['false_phishing']*100:.1f}%**")
     st.markdown("- Algorithm: Random Forest")
     st.divider()
 
@@ -225,7 +214,7 @@ with st.sidebar:
 
     if st.session_state.history:
         for item in reversed(st.session_state.history[-10:]):
-            icon  = "🔴" if item['label'] == 1 else "🟢"
+            icon  = ICONS[item['verdict']]
             short = item['url'][:40] + "..." if len(item['url']) > 40 else item['url']
             st.markdown(f"{icon} `{short}`")
 
@@ -235,6 +224,8 @@ with st.sidebar:
 # ─────────────────────────────────────────────────────────────
 st.title("🛡️ Phishing URL Classifier")
 st.markdown("Enter a URL below to check whether it is **legitimate** or a **phishing attempt**.")
+st.caption("This checks the URL text only, not the page itself, and it can be wrong. "
+           "A safe verdict is not a guarantee.")
 st.divider()
 
 # ── URL input ────────────────────────────────────────────────
@@ -246,7 +237,7 @@ with col_input:
         placeholder="https://example.com or paste any URL here..."
     )
 with col_btn:
-    analyse_btn = st.button("Analyse", use_container_width=True)
+    analyse_btn = st.button("Analyse", width='stretch')
 
 # Example URLs to help the user test
 with st.expander("Try an example URL"):
@@ -259,8 +250,12 @@ with st.expander("Try an example URL"):
 st.divider()
 
 # ── Run classification ───────────────────────────────────────
-if analyse_btn and url_input.strip():
-    url = url_input.strip()
+entered = url_input.strip()
+host = split_url(entered)[0]
+valid = '.' in host and ' ' not in host
+
+if analyse_btn and valid:
+    url = entered
 
     with st.spinner("Analysing URL..."):
         time.sleep(0.4)  # brief pause for UX — feels more like real analysis
@@ -270,38 +265,35 @@ if analyse_btn and url_input.strip():
     st.session_state.history.append({'url': url, **result})
 
     # ── RESULT BANNER ─────────────────────────────────────────
-    if result['label'] == 1:
-        st.markdown(f"""
-        <div class="result-phishing">
-          <p class="result-title" style="color:#ef4444">⚠️ PHISHING DETECTED</p>
-          <p class="result-sub">This URL shows signs of being a phishing attempt. Do not visit or enter credentials.</p>
-        </div>
-        """, unsafe_allow_html=True)
+    if result['verdict'] == 'Phishing':
+        css, color, title = 'result-phishing', '#ef4444', '⚠️ LIKELY PHISHING'
+        message = "This URL closely resembles known phishing links. Do not visit it or enter credentials."
+    elif result['verdict'] == 'Suspicious':
+        css, color, title = 'result-suspicious', '#f5a623', '🔎 SUSPICIOUS'
+        message = "This URL has some phishing traits. Check the address carefully before you trust it."
     else:
-        st.markdown(f"""
-        <div class="result-safe">
-          <p class="result-title" style="color:#22c55e">✅ LOOKS LEGITIMATE</p>
-          <p class="result-sub">No phishing indicators detected. Always stay cautious online.</p>
-        </div>
-        """, unsafe_allow_html=True)
+        css, color, title = 'result-safe', '#22c55e', '✅ LOOKS LEGITIMATE'
+        message = "This URL looks more like a legitimate link than a phishing one. Always stay cautious online."
+    st.markdown(f"""
+    <div class="{css}">
+      <p class="result-title" style="color:{color}">{title}</p>
+      <p class="result-sub">{message}</p>
+    </div>
+    """, unsafe_allow_html=True)
 
     st.markdown("")
 
     # ── CONFIDENCE METRICS ────────────────────────────────────
-    c1, c2, c3, c4 = st.columns(4)
+    c1, c2 = st.columns(2)
     with c1:
-        st.metric("Verdict",       "Phishing" if result['label'] == 1 else "Legitimate")
+        st.metric("Verdict",       result['verdict'])
     with c2:
-        st.metric("Confidence",    f"{result['confidence']:.1f}%")
-    with c3:
         st.metric("Phishing Risk", f"{result['phish_prob']:.1f}%")
-    with c4:
-        st.metric("Risk Level",    result['risk_level'])
 
     # ── PROBABILITY BAR ────────────────────────────────────────
     st.markdown("**Phishing Probability**")
     prob = result['phish_prob'] / 100
-    bar_color = "#ef4444" if prob > 0.5 else "#f5a623" if prob > 0.3 else "#22c55e"
+    bar_color = "#ef4444" if prob >= PHISHING_AT else "#f5a623" if prob >= SUSPICIOUS_AT else "#22c55e"
     st.markdown(f"""
     <div style="background:#1a1a1a;border-radius:8px;overflow:hidden;height:16px;margin-bottom:8px;">
       <div style="width:{prob*100:.1f}%;background:{bar_color};height:100%;
@@ -328,11 +320,10 @@ if analyse_btn and url_input.strip():
         # Flag features that indicate risk (non-zero suspicious indicators)
         is_risky = (
             (name in ['has_ip', 'num_at_signs', 'has_redirect', 'is_shortened', 'suspicious_tld',
-                      'domain_has_hyphen', 'num_suspicious_words'] and value > 0) or
-            (name == 'has_https' and value == 0) or
+                      'has_port', 'has_punycode', 'free_hosting', 'num_suspicious_words',
+                      'brand_in_wrong_domain', 'brand_lookalike'] and value > 0) or
             (name == 'url_length' and value > 75) or
-            (name == 'num_subdomains' and value > 2) or
-            (name == 'num_suspicious_words' and value > 0)
+            (name == 'num_subdomains' and value > 2)
         )
         rows.append({
             'Feature':    name,
@@ -342,10 +333,10 @@ if analyse_btn and url_input.strip():
         })
 
     feat_df = pd.DataFrame(rows).sort_values('Importance', ascending=False)
-    st.dataframe(feat_df, use_container_width=True, hide_index=True)
+    st.dataframe(feat_df, width='stretch', hide_index=True)
 
-elif analyse_btn and not url_input.strip():
-    st.warning("Please enter a URL to analyse.")
+elif analyse_btn:
+    st.warning("Please enter a full web address, such as https://example.com.")
 
 # ─────────────────────────────────────────────────────────────
 # SCAN HISTORY TABLE (full, at the bottom)
@@ -358,10 +349,8 @@ if st.session_state.history:
     for item in reversed(st.session_state.history):
         history_rows.append({
             'URL':         item['url'],
-            'Verdict':     "🔴 Phishing"  if item['label'] == 1 else "🟢 Legitimate",
+            'Verdict':     f"{ICONS[item['verdict']]} {item['verdict']}",
             'Phish %':     f"{item['phish_prob']:.1f}%",
-            'Risk Level':  item['risk_level'],
-            'Confidence':  f"{item['confidence']:.1f}%",
         })
 
-    st.dataframe(pd.DataFrame(history_rows), use_container_width=True, hide_index=True)
+    st.dataframe(pd.DataFrame(history_rows), width='stretch', hide_index=True)
