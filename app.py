@@ -123,10 +123,14 @@ st.markdown("""
 def load_model():
     model_path = 'model/phishing_model.pkl'
     if os.path.exists(model_path):
-        return joblib.load(model_path)
-    else:
-        # First-time setup: train the model automatically
-        st.info("⚙️ First run detected — training the classifier. This takes about 15 seconds...")
+        try:
+            return joblib.load(model_path)
+        except Exception as e:
+            # A model saved by one scikit-learn version may not load in another.
+            # Log the reason, then rebuild the model with the installed version.
+            print(f"Could not load {model_path}: {type(e).__name__}: {e}. Retraining.")
+
+    with st.spinner("Training the classifier, please wait..."):
         return train_and_save()
 
 
